@@ -103,10 +103,11 @@ async function getTransaction(req, res) {
 
     const evalData = doc.evalData ?? {};
 
-    const [clientsById, regionsById, citiesById] = await Promise.all([
+    const [clientsById, regionsById, citiesById, usersById] = await Promise.all([
       fetchClientsByIds([doc.clientId]),
       fetchRegionsByIds([evalData.regionId]),
       fetchCitiesByIds([evalData.cityId]),
+      fetchUsersByIds(authorIdsOf(evalData)),
     ]);
 
     const client = doc.clientId ? clientsById.get(String(doc.clientId)) : null;
@@ -122,6 +123,7 @@ async function getTransaction(req, res) {
       client,
       region,
       city,
+      usersById,
     );
 
     return res.json({
@@ -154,10 +156,11 @@ async function bulkGetTransactions(req, res) {
 
     const docs = await Transaction.find({ _id: { $in: validIds } }).lean();
 
-    const [clientsById, regionsById, citiesById] = await Promise.all([
+    const [clientsById, regionsById, citiesById, usersById] = await Promise.all([
       fetchClientsByIds(docs.map((d) => d.clientId)),
       fetchRegionsByIds(docs.map((d) => d.evalData?.regionId)),
       fetchCitiesByIds(docs.map((d) => d.evalData?.cityId)),
+      fetchUsersByIds(docs.flatMap((d) => authorIdsOf(d.evalData ?? {}))),
     ]);
 
     const items = [];
@@ -170,6 +173,7 @@ async function bulkGetTransactions(req, res) {
         doc.clientId ? clientsById.get(String(doc.clientId)) : null,
         evalData.regionId ? regionsById.get(String(evalData.regionId)) : null,
         evalData.cityId ? citiesById.get(String(evalData.cityId)) : null,
+        usersById,
       );
 
       items.push(serialized.item);
@@ -248,6 +252,46 @@ async function fetchClientsByIds(clientIds) {
       name: c.name ?? null,
       phone: c.phone ?? null,
       email: c.email ?? null,
+    });
+  }
+  return map;
+}
+
+function authorIdsOf(evalData) {
+  const entries = Array.isArray(evalData?.authorEntries)
+    ? evalData.authorEntries
+    : [];
+  return entries.map((a) => a?.signatoryId).filter(Boolean);
+}
+
+/**
+ * Looks up the users behind the report authors (signatoryId is a user _id) and
+ * returns a Map keyed by id string -> the name / membership number / role the
+ * Taqeem valuer dropdown is matched on.
+ */
+async function fetchUsersByIds(userIds) {
+  const validIds = [...new Set((userIds || []).filter(Boolean).map(String))].filter(
+    (id) => mongoose.Types.ObjectId.isValid(id),
+  );
+  if (validIds.length === 0) return new Map();
+
+  const users = await User.find({ _id: { $in: validIds } })
+    .select({
+      username: 1,
+      role: 1,
+      valuationReportDisplayName: 1,
+      valuationReportJobTitle: 1,
+      valuationReportMembershipNo: 1,
+    })
+    .lean();
+
+  const map = new Map();
+  for (const u of users) {
+    map.set(u._id.toString(), {
+      name: u.valuationReportDisplayName || u.username || "",
+      jobTitle: u.valuationReportJobTitle ?? "",
+      membershipNo: u.valuationReportMembershipNo ?? "",
+      memberRole: u.role ?? "",
     });
   }
   return map;
@@ -335,12 +379,35 @@ function serializeTransaction(doc) {
 }
 
 /**
- * Builds the `valuers` array used by create_and_submit_report() to decide
- * whether to run the valuers step. There's no explicit `valuers` field in
- * the schema, so this is inferred from the author1..4 slots — flagging
- * that assumption in case the form actually needs a different shape.
+ * Builds the `valuers` array the real-estate filler uses to fill the
+ * "report participants" section. Each evalData.authorEntries item is resolved
+ * against its user so the filler can match the Taqeem dropdown option
+ * ("name - membershipNo - ...") by membership number / name.
+ * Falls back to the legacy author1..4 slots when authorEntries is empty.
  */
-function buildValuers(evalData) {
+function buildValuers(evalData, usersById = new Map()) {
+  const entries = Array.isArray(evalData.authorEntries)
+    ? evalData.authorEntries
+    : [];
+
+  if (entries.length > 0) {
+    return entries
+      .filter((a) => a && a.signatoryId)
+      .map((a) => {
+        const sid = String(a.signatoryId);
+        const user = usersById.get(sid);
+        return {
+          signatoryId: sid,
+          name: user?.name ?? "",
+          membershipNo: user?.membershipNo ?? "",
+          memberRole: user?.memberRole ?? "",
+          title: a.title || user?.jobTitle || "",
+          roles: Array.isArray(a.roles) ? a.roles : [],
+          percentage: typeof a.percentage === "string" ? a.percentage : "",
+        };
+      });
+  }
+
   return [1, 2, 3, 4]
     .map((n) => ({
       id: evalData[`author${n}Id`] || null,
@@ -441,7 +508,7 @@ function buildFillerValues(doc, client, region, city) {
   return { values, warnings };
 }
 
-function serializeTransactionForFiller(doc, client, region, city) {
+function serializeTransactionForFiller(doc, client, region, city, usersById) {
   const evalData = doc.evalData ?? {};
   const { values, warnings } = buildFillerValues(doc, client, region, city);
 
@@ -450,7 +517,7 @@ function serializeTransactionForFiller(doc, client, region, city) {
       id: doc._id.toString(),
       _id: doc._id.toString(),
       ...values,
-      valuers: buildValuers(evalData),
+      valuers: buildValuers(evalData, usersById),
       evalData,
       reportId: doc.reportId ?? null,
       isOpened: doc.isOpened ?? false,
